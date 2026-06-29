@@ -254,6 +254,27 @@ fn map_api_error_ignores_unparseable_rate_limit_reached_type_headers() {
 }
 
 #[test]
+fn map_api_error_clarifies_direct_transport_429_without_retry_exhaustion_wording() {
+    let mut headers = HeaderMap::new();
+    headers.insert(REQUEST_ID_HEADER, http::HeaderValue::from_static("req-429"));
+
+    let err = map_api_error(ApiError::Transport(TransportError::Http {
+        status: http::StatusCode::TOO_MANY_REQUESTS,
+        url: Some("http://example.com/v1/responses".to_string()),
+        headers: Some(headers),
+        body: Some(r#"{"error":{"type":"rate_limit_error"}}"#.to_string()),
+    }));
+
+    let CodexErr::RetryLimit(err) = err else {
+        panic!("expected CodexErr::RetryLimit, got {err:?}");
+    };
+    assert_eq!(
+        err.to_string(),
+        "rate limited: HTTP 429 Too Many Requests, request id: req-429"
+    );
+}
+
+#[test]
 fn map_api_error_extracts_identity_auth_details_from_headers() {
     let mut headers = HeaderMap::new();
     headers.insert(REQUEST_ID_HEADER, http::HeaderValue::from_static("req-401"));

@@ -191,6 +191,40 @@ fn to_error_event_handles_response_stream_failed() {
 }
 
 #[test]
+fn retry_limit_error_formats_transport_429_as_rate_limited() {
+    let err = CodexErr::RetryLimit(RetryLimitReachedError {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        request_id: Some("req-429".to_string()),
+    });
+
+    let event = err.to_error_event(Some("prefix".to_string()));
+
+    assert_eq!(
+        event.message,
+        "prefix: rate limited: HTTP 429 Too Many Requests, request id: req-429"
+    );
+    assert_eq!(
+        event.codex_error_info,
+        Some(CodexErrorInfo::ResponseTooManyFailedAttempts {
+            http_status_code: Some(429)
+        })
+    );
+}
+
+#[test]
+fn retry_limit_error_keeps_retry_exhaustion_wording_for_non_429_statuses() {
+    let err = RetryLimitReachedError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        request_id: Some("req-503".to_string()),
+    };
+
+    assert_eq!(
+        err.to_string(),
+        "exceeded retry limit, last status: 503 Service Unavailable, request id: req-503"
+    );
+}
+
+#[test]
 fn sandbox_denied_reports_exit_code_when_no_output_available() {
     let output = ExecToolCallOutput {
         exit_code: 13,

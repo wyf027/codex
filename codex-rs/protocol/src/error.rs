@@ -408,15 +408,20 @@ pub struct RetryLimitReachedError {
 
 impl std::fmt::Display for RetryLimitReachedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "exceeded retry limit, last status: {}{}",
-            self.status,
-            self.request_id
-                .as_ref()
-                .map(|id| format!(", request id: {id}"))
-                .unwrap_or_default()
-        )
+        let request_id_suffix = self
+            .request_id
+            .as_ref()
+            .map(|id| format!(", request id: {id}"))
+            .unwrap_or_default();
+        if self.status == StatusCode::TOO_MANY_REQUESTS {
+            write!(f, "rate limited: HTTP {}{}", self.status, request_id_suffix)
+        } else {
+            write!(
+                f,
+                "exceeded retry limit, last status: {}{}",
+                self.status, request_id_suffix
+            )
+        }
     }
 }
 
