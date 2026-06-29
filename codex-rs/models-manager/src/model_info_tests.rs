@@ -72,3 +72,18 @@ fn model_context_window_uses_model_value_without_override() {
 
     assert_eq!(updated, model);
 }
+
+#[test]
+fn local_personality_template_uses_model_neutral_header() {
+    let messages =
+        local_personality_messages_for_slug("gpt-5.2-codex").expect("expected local template");
+    let instructions_template = messages
+        .instructions_template
+        .expect("expected instructions template");
+
+    assert_eq!(
+        instructions_template,
+        format!("{DEFAULT_PERSONALITY_HEADER}\n\n{PERSONALITY_PLACEHOLDER}\n\n{BASE_INSTRUCTIONS}")
+    );
+    assert!(!instructions_template.contains("based on GPT-5"));
+}

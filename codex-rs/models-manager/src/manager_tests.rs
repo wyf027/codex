@@ -1053,3 +1053,21 @@ fn bundled_models_json_roundtrips() {
         "bundled models.json should contain at least one model"
     );
 }
+
+#[test]
+fn bundled_gpt_5_5_base_instructions_are_model_neutral() {
+    let response = crate::bundled_models_response()
+        .unwrap_or_else(|err| panic!("bundled models.json should parse: {err}"));
+    let model = response
+        .models
+        .iter()
+        .find(|model| model.slug == "gpt-5.5")
+        .unwrap_or_else(|| panic!("gpt-5.5 should exist in bundled models.json"));
+
+    assert!(
+        model
+            .base_instructions
+            .starts_with("You are Codex, a coding agent.")
+    );
+    assert!(!model.base_instructions.contains("based on GPT-5"));
+}
