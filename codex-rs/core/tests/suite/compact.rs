@@ -4396,6 +4396,122 @@ async fn snapshot_request_shape_pre_turn_compaction_strips_incoming_model_switch
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_window_error_auto_compacts_and_retries_turn() {
+    skip_if_no_network!();
+
+    let server = start_mock_server().await;
+
+    let first_turn = sse(vec![
+        ev_assistant_message("m1", FIRST_REPLY),
+        ev_completed_with_tokens("r1", /*total_tokens*/ 190),
+    ]);
+    let failed_turn = sse_failed(
+        "resp_context_window",
+        "context_length_exceeded",
+        CONTEXT_LIMIT_MESSAGE,
+    );
+    let compact_turn = sse(vec![
+        ev_assistant_message("m2", AUTO_SUMMARY_TEXT),
+        ev_completed_with_tokens("r2", /*total_tokens*/ 20),
+    ]);
+    let retried_turn = sse(vec![
+        ev_assistant_message("m3", FINAL_REPLY),
+        ev_completed_with_tokens("r3", /*total_tokens*/ 80),
+    ]);
+    let request_log = mount_sse_sequence(
+        &server,
+        vec![first_turn, failed_turn, compact_turn, retried_turn],
+    )
+    .await;
+
+    let mut model_provider = non_openai_model_provider(&server);
+    model_provider.stream_max_retries = Some(0);
+    let codex = test_codex()
+        .with_config(move |config| {
+            config.model_provider = model_provider;
+            set_test_compact_prompt(config);
+            config.model_auto_compact_token_limit = Some(200);
+        })
+        .build(&server)
+        .await
+        .expect("build codex")
+        .codex;
+
+    codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "USER_ONE".to_string(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: Default::default(),
+        })
+        .await
+        .expect("submit first user");
+    wait_for_event(&codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
+
+    codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "USER_TWO".to_string(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: Default::default(),
+        })
+        .await
+        .expect("submit second user");
+
+    let turn_outcome: Result<()> = wait_for_event_match(&codex, |event| match event {
+        EventMsg::TurnComplete(_) => Some(Ok(())),
+        EventMsg::Error(err) => Some(Err(anyhow!(
+            "unexpected error after auto-compact recovery: {}",
+            err.message
+        ))),
+        _ => None,
+    })
+    .await;
+    turn_outcome.expect("second turn should recover after auto-compaction");
+
+    let requests = request_log.requests();
+    assert_eq!(
+        requests.len(),
+        4,
+        "expected initial turn, failed turn request, auto compact request, and retry request"
+    );
+
+    let failed_body = requests[1].body_json().to_string();
+    assert!(
+        failed_body.contains("USER_TWO"),
+        "failed sampling request should include the current user message"
+    );
+    assert!(
+        !body_contains_text(&failed_body, SUMMARIZATION_PROMPT),
+        "failed sampling request should not already be the compaction request"
+    );
+
+    let compact_body = requests[2].body_json().to_string();
+    assert!(
+        body_contains_text(&compact_body, SUMMARIZATION_PROMPT),
+        "auto compact recovery should issue the summarization prompt"
+    );
+
+    let retried_body = requests[3].body_json().to_string();
+    assert!(
+        retried_body.contains("USER_TWO"),
+        "retried turn should keep the current user message"
+    );
+    assert!(
+        retried_body.contains(AUTO_SUMMARY_TEXT),
+        "retried turn should include the compacted summary"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_request_shape_pre_turn_compaction_context_window_exceeded() {
     skip_if_no_network!();
 

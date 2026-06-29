@@ -222,6 +222,7 @@ pub(crate) async fn run_turn(
     // 2. After auto-compact, when model/tool continuation needs to resume before any steer.
 
     let mut next_step_context = Some(first_step_context);
+    let mut attempted_context_window_recovery = false;
     loop {
         // Note that pending_input would be something like a message the user
         // submitted through the UI while the model was running. Though the UI
@@ -296,6 +297,7 @@ pub(crate) async fn run_turn(
         .await;
         match sampling_request_result {
             Ok((sampling_request_output, sampling_request_input)) => {
+                attempted_context_window_recovery = false;
                 let SamplingRequestResult {
                     needs_follow_up: model_needs_follow_up,
                     last_agent_message: sampling_request_last_agent_message,
@@ -413,6 +415,33 @@ pub(crate) async fn run_turn(
                     }
                     break;
                 }
+                continue;
+            }
+            Err(CodexErr::ContextWindowExceeded) if !attempted_context_window_recovery => {
+                attempted_context_window_recovery = true;
+                info!(
+                    turn_id = %turn_context.sub_id,
+                    "sampling request exceeded the context window; auto-compacting and retrying the turn"
+                );
+                if let Err(err) = run_auto_compact(
+                    &sess,
+                    Arc::clone(&step_context),
+                    &mut client_session,
+                    InitialContextInjection::BeforeLastUserMessage(Arc::clone(&world_state)),
+                    CompactionReason::ContextLimit,
+                    CompactionPhase::MidTurn,
+                )
+                .await
+                {
+                    if matches!(err, CodexErr::TurnAborted) {
+                        return Err(err);
+                    }
+                    let error = err.to_codex_protocol_error();
+                    sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone())
+                        .await;
+                    return Ok(None);
+                }
+                can_drain_pending_input = false;
                 continue;
             }
             Err(err @ CodexErr::TurnAborted) => {

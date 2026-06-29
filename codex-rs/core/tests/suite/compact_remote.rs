@@ -2,6 +2,7 @@ use core_test_support::test_codex::local_selections;
 use std::fs;
 
 use anyhow::Result;
+use anyhow::anyhow;
 use codex_core::compact::SUMMARY_PREFIX;
 use codex_features::Feature;
 use codex_login::CodexAuth;
@@ -3576,6 +3577,112 @@ async fn snapshot_request_shape_remote_pre_turn_compaction_strips_incoming_model
                 ),
             ]
         )
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_context_window_error_auto_compacts_and_retries_turn() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let harness = TestCodexHarness::with_builder(
+        test_codex()
+            .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+            .with_config(|config| {
+                config.model_auto_compact_token_limit = Some(200);
+            }),
+    )
+    .await?;
+    let codex = harness.test().codex.clone();
+
+    let responses_mock = responses::mount_response_sequence(
+        harness.server(),
+        vec![
+            responses::sse_response(responses::sse(vec![
+                responses::ev_assistant_message("m1", "REMOTE_FIRST_REPLY"),
+                responses::ev_completed_with_tokens("r1", /*total_tokens*/ 190),
+            ])),
+            responses::sse_response(responses::sse_failed(
+                "resp-context-window",
+                "context_length_exceeded",
+                "Your input exceeds the context window of this model. Please adjust your input and try again.",
+            )),
+            responses::sse_response(responses::sse(vec![
+                responses::ev_assistant_message("m2", "REMOTE_FINAL_REPLY"),
+                responses::ev_completed_with_tokens("r2", /*total_tokens*/ 80),
+            ])),
+        ],
+    )
+    .await;
+    let compact_mock = responses::mount_compact_response_once(
+        harness.server(),
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "application/json")
+            .set_body_json(json!({
+                "output": compacted_summary_only_output("REMOTE_AUTO_COMPACT_SUMMARY"),
+            })),
+    )
+    .await;
+
+    codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "USER_ONE".to_string(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: Default::default(),
+        })
+        .await?;
+    wait_for_turn_complete(&codex).await;
+
+    codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "USER_TWO".to_string(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: Default::default(),
+        })
+        .await?;
+
+    let turn_outcome: Result<()> = wait_for_event_match(&codex, |event| match event {
+        EventMsg::TurnComplete(_) => Some(Ok(())),
+        EventMsg::Error(err) => Some(Err(anyhow!(
+            "unexpected error after remote auto-compact recovery: {}",
+            err.message
+        ))),
+        _ => None,
+    })
+    .await;
+    turn_outcome?;
+
+    assert_eq!(compact_mock.requests().len(), 1);
+
+    let requests = responses_mock.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "expected initial turn, failed turn request, and retried turn request"
+    );
+    assert!(
+        requests[1].body_json().to_string().contains("USER_TWO"),
+        "failed remote sampling request should include the current user message"
+    );
+    let retried_turn = requests[2].body_json().to_string();
+    assert!(
+        retried_turn.contains("USER_TWO"),
+        "retried remote turn should keep the current user message"
+    );
+    assert!(
+        retried_turn.contains("REMOTE_AUTO_COMPACT_SUMMARY"),
+        "retried remote turn should include the compacted summary"
     );
 
     Ok(())
