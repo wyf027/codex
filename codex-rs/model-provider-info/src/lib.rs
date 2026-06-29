@@ -406,6 +406,18 @@ impl ModelProviderInfo {
             })
     }
 
+    /// Returns whether this provider must use Codex-managed OpenAI auth.
+    ///
+    /// Providers that source credentials from provider config, provider-specific
+    /// env vars, or AWS auth do not use this path.
+    pub fn uses_first_party_auth_path(&self) -> bool {
+        self.requires_openai_auth
+            && self.env_key.is_none()
+            && self.experimental_bearer_token.is_none()
+            && self.auth.is_none()
+            && self.aws.is_none()
+    }
+
     pub fn is_amazon_bedrock(&self) -> bool {
         self.name == AMAZON_BEDROCK_PROVIDER_NAME
     }

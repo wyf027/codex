@@ -1,9 +1,12 @@
 #![allow(clippy::unwrap_used)]
+use codex_login::CODEX_ACCESS_TOKEN_ENV_VAR;
+use codex_login::CODEX_API_KEY_ENV_VAR;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::mount_sse_once_match;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
 use core_test_support::test_codex_exec::test_codex_exec;
+use predicates::str::contains;
 use wiremock::matchers::header;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -26,6 +29,35 @@ async fn exec_uses_codex_api_key_env_var() -> anyhow::Result<()> {
         .arg("echo testing codex api key")
         .assert()
         .success();
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_fails_fast_without_first_party_auth() -> anyhow::Result<()> {
+    let test = test_codex_exec();
+    let server = start_mock_server().await;
+    let repo_root = codex_utils_cargo_bin::repo_root()?;
+
+    test.cmd_with_server(&server)
+        .env_remove(CODEX_API_KEY_ENV_VAR)
+        .env_remove(CODEX_ACCESS_TOKEN_ENV_VAR)
+        .env_remove("OPENAI_API_KEY")
+        .arg("--skip-git-repo-check")
+        .arg("-C")
+        .arg(&repo_root)
+        .arg("echo testing codex api key")
+        .assert()
+        .failure()
+        .stderr(contains(
+            "No usable Codex credentials were found for model provider `openai`.",
+        ));
+
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert!(
+        requests.is_empty(),
+        "expected no network requests, got {requests:#?}"
+    );
 
     Ok(())
 }

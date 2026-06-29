@@ -75,6 +75,7 @@ use codex_core::path_utils;
 use codex_feedback::CodexFeedback;
 use codex_git_utils::get_git_repo_root;
 use codex_login::AuthConfig;
+use codex_login::AuthManager;
 use codex_login::default_client::set_default_client_residency_requirement;
 use codex_login::default_client::set_default_originator;
 use codex_login::enforce_login_restrictions;
@@ -492,6 +493,17 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     {
         eprintln!("{err}");
         std::process::exit(1);
+    }
+
+    if config.model_provider.uses_first_party_auth_path() {
+        let auth_manager =
+            AuthManager::shared_from_config(&config, /*enable_codex_api_key_env*/ true).await;
+        if auth_manager.auth().await.is_none() {
+            return Err(anyhow::anyhow!(
+                "No usable Codex credentials were found for model provider `{}`. Run `codex login` or set `CODEX_API_KEY` or `CODEX_ACCESS_TOKEN`.",
+                config.model_provider_id
+            ));
+        }
     }
 
     let otel = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

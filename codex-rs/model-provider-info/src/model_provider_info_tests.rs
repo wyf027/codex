@@ -224,6 +224,46 @@ fn test_uses_openai_actor_authorization() {
 }
 
 #[test]
+fn test_uses_first_party_auth_path_for_builtin_openai_provider() {
+    let provider = ModelProviderInfo::create_openai_provider(/*base_url*/ None);
+
+    assert!(provider.uses_first_party_auth_path());
+}
+
+#[test]
+fn test_uses_first_party_auth_path_is_disabled_by_provider_managed_auth() {
+    let mut provider = ModelProviderInfo::create_openai_provider(/*base_url*/ None);
+
+    provider.requires_openai_auth = false;
+    assert!(!provider.uses_first_party_auth_path());
+
+    provider.requires_openai_auth = true;
+    provider.env_key = Some("OPENAI_API_KEY".to_string());
+    assert!(!provider.uses_first_party_auth_path());
+
+    provider.env_key = None;
+    provider.experimental_bearer_token = Some("provider-token".to_string());
+    assert!(!provider.uses_first_party_auth_path());
+
+    provider.experimental_bearer_token = None;
+    provider.auth = Some(ModelProviderAuthInfo {
+        command: "print-token".to_string(),
+        args: Vec::new(),
+        timeout_ms: NonZeroU64::new(5_000).expect("non-zero timeout"),
+        refresh_interval_ms: 300_000,
+        cwd: AbsolutePathBuf::current_dir().expect("current dir"),
+    });
+    assert!(!provider.uses_first_party_auth_path());
+
+    provider.auth = None;
+    provider.aws = Some(ModelProviderAwsAuthInfo {
+        profile: None,
+        region: None,
+    });
+    assert!(!provider.uses_first_party_auth_path());
+}
+
+#[test]
 fn test_deserialize_provider_auth_config_defaults() {
     let base_dir = tempdir().unwrap();
     let provider_toml = r#"
