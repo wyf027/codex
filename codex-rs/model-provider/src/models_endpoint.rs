@@ -59,10 +59,9 @@ impl OpenAiModelsEndpoint {
     }
 
     async fn uses_codex_backend(&self) -> bool {
-        self.auth()
-            .await
+        self.auth_manager
             .as_ref()
-            .is_some_and(CodexAuth::uses_codex_backend)
+            .is_some_and(|auth_manager| auth_manager.current_auth_uses_codex_backend())
     }
 
     async fn list_models(
@@ -227,9 +226,30 @@ impl RequestTelemetry for ModelsRequestTelemetry {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU64;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+    use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
 
     use super::*;
+    use chrono::Duration as ChronoDuration;
+    use chrono::Utc;
+    use codex_login::AuthCredentialsStoreMode;
+    use codex_login::AuthDotJson;
+    use codex_login::AuthKeyringBackendKind;
+    use codex_login::REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR;
+    use codex_login::save_auth;
+    use codex_login::token_data::IdTokenInfo;
+    use codex_login::token_data::TokenData;
+    use codex_protocol::auth::AuthMode;
     use codex_protocol::config_types::ModelProviderAuthInfo;
+    use serde_json::json;
+    use wiremock::Mock;
+    use wiremock::MockServer;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::method;
+    use wiremock::matchers::path;
 
     fn provider_info_with_command_auth() -> ModelProviderInfo {
         ModelProviderInfo {
@@ -266,5 +286,114 @@ mod tests {
         );
 
         assert!(!endpoint.has_command_auth());
+    }
+
+    #[tokio::test]
+    async fn uses_codex_backend_avoids_refresh_for_stale_cached_chatgpt_auth() {
+        let _auth_env_lock = auth_env_lock().lock().expect("auth env lock");
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "new-access-token",
+                "refresh_token": "new-refresh-token"
+            })))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let _refresh_token_endpoint_guard = EnvVarGuard::set(
+            REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR,
+            format!("{}/oauth/token", server.uri()),
+        );
+
+        let codex_home = unique_temp_dir();
+        let auth_manager = AuthManager::shared(
+            codex_home.clone(),
+            /*enable_codex_api_key_env*/ false,
+            AuthCredentialsStoreMode::File,
+            /*forced_chatgpt_workspace_id*/ None,
+            /*chatgpt_base_url*/ None,
+            AuthKeyringBackendKind::default(),
+            /*auth_route_config*/ None,
+        )
+        .await;
+        save_auth(
+            codex_home.as_path(),
+            &AuthDotJson {
+                auth_mode: Some(AuthMode::Chatgpt),
+                openai_api_key: None,
+                tokens: Some(TokenData {
+                    id_token: IdTokenInfo {
+                        raw_jwt: "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1c2VyLTEyMyJ9.c2ln".to_string(),
+                        ..Default::default()
+                    },
+                    access_token: "stale-access-token".to_string(),
+                    refresh_token: "stale-refresh-token".to_string(),
+                    account_id: Some("account-id".to_string()),
+                }),
+                last_refresh: Some(Utc::now() - ChronoDuration::days(9)),
+                agent_identity: None,
+                personal_access_token: None,
+                bedrock_api_key: None,
+            },
+            AuthCredentialsStoreMode::File,
+            AuthKeyringBackendKind::default(),
+        )
+        .expect("save chatgpt auth");
+        auth_manager.reload().await;
+        assert_eq!(auth_manager.auth_mode(), Some(AuthMode::Chatgpt));
+        let endpoint = OpenAiModelsEndpoint::new(
+            ModelProviderInfo::create_openai_provider(/*base_url*/ None),
+            Some(auth_manager),
+        );
+
+        assert!(endpoint.uses_codex_backend().await);
+        server.verify().await;
+        let _ = std::fs::remove_dir_all(&codex_home);
+    }
+
+    fn unique_temp_dir() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "codex-model-provider-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ))
+    }
+
+    fn auth_env_lock() -> &'static Mutex<()> {
+        static AUTH_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        AUTH_ENV_LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous_value: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: String) -> Self {
+            let previous_value = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self {
+                key,
+                previous_value,
+            }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(previous_value) = self.previous_value.as_ref() {
+                    std::env::set_var(self.key, previous_value);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
     }
 }
