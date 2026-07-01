@@ -5,6 +5,8 @@
 
 use super::*;
 use crate::app_backtrack::SIDE_EDIT_PREVIOUS_UNAVAILABLE_MESSAGE;
+use crossterm::event::MouseEvent;
+use crossterm::event::MouseEventKind;
 
 impl App {
     pub(super) async fn launch_external_editor(&mut self, tui: &mut tui::Tui) {
@@ -89,6 +91,44 @@ impl App {
         tui.frame_requester().schedule_frame();
     }
 
+    pub(super) fn maybe_open_transcript_overlay_for_scrollback_key(
+        &mut self,
+        tui: &mut tui::Tui,
+        key_event: KeyEvent,
+    ) -> bool {
+        if self.overlay.is_some()
+            || !self.chat_widget.no_modal_or_popup_active()
+            || !self.keymap.pager.page_up.is_pressed(key_event)
+        {
+            return false;
+        }
+
+        self.open_transcript_overlay(tui);
+        if let Some(Overlay::Transcript(transcript)) = &mut self.overlay {
+            let _ = transcript.handle_event(tui, TuiEvent::Key(key_event));
+        }
+        true
+    }
+
+    pub(super) fn maybe_open_transcript_overlay_for_scrollback_mouse(
+        &mut self,
+        tui: &mut tui::Tui,
+        mouse_event: MouseEvent,
+    ) -> bool {
+        if self.overlay.is_some()
+            || !self.chat_widget.no_modal_or_popup_active()
+            || !matches!(mouse_event.kind, MouseEventKind::ScrollUp)
+        {
+            return false;
+        }
+
+        self.open_transcript_overlay(tui);
+        if let Some(Overlay::Transcript(transcript)) = &mut self.overlay {
+            let _ = transcript.handle_event(tui, TuiEvent::Mouse(mouse_event));
+        }
+        true
+    }
+
     pub(super) async fn handle_key_event(
         &mut self,
         tui: &mut tui::Tui,
@@ -142,6 +182,10 @@ impl App {
             return;
         }
 
+        if self.maybe_open_transcript_overlay_for_scrollback_key(tui, key_event) {
+            return;
+        }
+
         let app_keymap_shortcuts_available = self.app_keymap_shortcuts_available();
 
         if app_keymap_shortcuts_available && self.keymap.app.toggle_vim_mode.is_pressed(key_event) {
@@ -165,13 +209,7 @@ impl App {
         }
 
         if app_keymap_shortcuts_available && self.keymap.app.open_transcript.is_pressed(key_event) {
-            // Enter alternate screen and set viewport to full size.
-            let _ = tui.enter_alt_screen();
-            self.overlay = Some(Overlay::new_transcript(
-                self.transcript_cells.clone(),
-                self.keymap.pager.clone(),
-            ));
-            tui.frame_requester().schedule_frame();
+            self.open_transcript_overlay(tui);
             return;
         }
 
@@ -286,6 +324,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::super::test_support::make_test_app;
+    use crate::pager_overlay::Overlay;
+    use crate::tui::test_support::make_test_tui;
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
 
     #[tokio::test]
     async fn app_keymap_shortcuts_are_disabled_while_keymap_view_is_active() {
@@ -296,5 +341,46 @@ mod tests {
         app.chat_widget.open_keymap_debug(&keymap);
 
         assert!(!app.app_keymap_shortcuts_available());
+    }
+
+    #[test]
+    fn page_up_opens_transcript_overlay() {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        rt.block_on(async {
+            let mut app = make_test_app().await;
+            let mut tui = make_test_tui().expect("tui");
+
+            let opened = app.maybe_open_transcript_overlay_for_scrollback_key(
+                &mut tui,
+                KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            );
+
+            assert!(opened);
+            assert!(matches!(app.overlay, Some(Overlay::Transcript(_))));
+            assert!(tui.is_alt_screen_active());
+        });
+    }
+
+    #[test]
+    fn scroll_up_mouse_opens_transcript_overlay() {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        rt.block_on(async {
+            let mut app = make_test_app().await;
+            let mut tui = make_test_tui().expect("tui");
+
+            let opened = app.maybe_open_transcript_overlay_for_scrollback_mouse(
+                &mut tui,
+                MouseEvent {
+                    kind: MouseEventKind::ScrollUp,
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+
+            assert!(opened);
+            assert!(matches!(app.overlay, Some(Overlay::Transcript(_))));
+            assert!(tui.is_alt_screen_active());
+        });
     }
 }
