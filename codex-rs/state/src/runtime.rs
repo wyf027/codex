@@ -53,9 +53,19 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::OnceLock;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
+#[cfg(test)]
+use tokio::sync::Notify;
 use tracing::warn;
 
 mod agent_jobs;
@@ -304,13 +314,26 @@ impl StateRuntime {
             thread_updated_at_millis: Arc::new(AtomicI64::new(thread_updated_at_millis)),
             thread_recency_at_millis: Arc::new(AtomicI64::new(thread_recency_at_millis)),
         });
-        if let Err(err) = runtime.run_logs_startup_maintenance().await {
-            warn!(
-                "failed to run startup maintenance for logs db at {}: {err}",
-                logs_path.display(),
-            );
-        }
+        runtime.spawn_logs_startup_maintenance(logs_path.clone());
         Ok(runtime)
+    }
+
+    fn spawn_logs_startup_maintenance(self: &Arc<Self>, logs_path: PathBuf) {
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            #[cfg(test)]
+            if let Some(test_hook) = current_startup_maintenance_test_hook() {
+                test_hook.started.store(true, Ordering::SeqCst);
+                test_hook.started_notify.notify_waiters();
+                test_hook.release_notify.notified().await;
+            }
+            if let Err(err) = runtime.run_logs_startup_maintenance().await {
+                warn!(
+                    "failed to run startup maintenance for logs db at {}: {err}",
+                    logs_path.display(),
+                );
+            }
+        });
     }
 
     /// Return the configured Codex home directory for this runtime.
@@ -351,6 +374,78 @@ impl StateRuntime {
         pool.close().await;
         Ok(true)
     }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct StartupMaintenanceTestHook {
+    started: Arc<AtomicBool>,
+    started_notify: Arc<Notify>,
+    release_notify: Arc<Notify>,
+}
+
+#[cfg(test)]
+impl StartupMaintenanceTestHook {
+    pub(crate) async fn wait_until_started(&self) {
+        if self.started.load(Ordering::SeqCst) {
+            return;
+        }
+        self.started_notify.notified().await;
+    }
+
+    pub(crate) fn release(&self) {
+        self.release_notify.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct StartupMaintenanceTestHookGuard {
+    hook: StartupMaintenanceTestHook,
+}
+
+#[cfg(test)]
+impl StartupMaintenanceTestHookGuard {
+    pub(crate) fn hook(&self) -> StartupMaintenanceTestHook {
+        self.hook.clone()
+    }
+}
+
+#[cfg(test)]
+impl Drop for StartupMaintenanceTestHookGuard {
+    fn drop(&mut self) {
+        self.hook.release();
+        *startup_maintenance_test_hook_slot()
+            .lock()
+            .expect("startup maintenance test hook lock") = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_startup_maintenance_test_hook() -> StartupMaintenanceTestHookGuard {
+    let hook = StartupMaintenanceTestHook {
+        started: Arc::new(AtomicBool::new(false)),
+        started_notify: Arc::new(Notify::new()),
+        release_notify: Arc::new(Notify::new()),
+    };
+    *startup_maintenance_test_hook_slot()
+        .lock()
+        .expect("startup maintenance test hook lock") = Some(hook.clone());
+    StartupMaintenanceTestHookGuard { hook }
+}
+
+#[cfg(test)]
+fn current_startup_maintenance_test_hook() -> Option<StartupMaintenanceTestHook> {
+    startup_maintenance_test_hook_slot()
+        .lock()
+        .expect("startup maintenance test hook lock")
+        .clone()
+}
+
+#[cfg(test)]
+fn startup_maintenance_test_hook_slot() -> &'static Mutex<Option<StartupMaintenanceTestHook>> {
+    static STARTUP_MAINTENANCE_TEST_HOOK: OnceLock<Mutex<Option<StartupMaintenanceTestHook>>> =
+        OnceLock::new();
+    STARTUP_MAINTENANCE_TEST_HOOK.get_or_init(|| Mutex::new(None))
 }
 
 async fn close_sqlite_pools(pools: &[&SqlitePool]) {

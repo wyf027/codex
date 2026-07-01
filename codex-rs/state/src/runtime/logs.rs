@@ -542,6 +542,7 @@ fn push_like_filters(builder: &mut QueryBuilder<Sqlite>, column: &str, filters: 
 mod tests {
     use super::StateRuntime;
     use super::format_feedback_log_line;
+    use super::install_startup_maintenance_test_hook;
     use super::test_support::unique_temp_dir;
     use crate::LogEntry;
     use crate::LogQuery;
@@ -554,6 +555,8 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
     use std::borrow::Cow;
     use std::path::Path;
+    use std::time::Duration;
+    use tokio::time::timeout;
 
     async fn open_db_pool(path: &Path) -> SqlitePool {
         SqlitePool::connect_with(
@@ -581,10 +584,11 @@ mod tests {
         let runtime = StateRuntime::init(codex_home.clone(), "test-provider".to_string())
             .await
             .expect("initialize runtime");
+        let now = Utc::now().timestamp();
 
         runtime
             .insert_logs(&[LogEntry {
-                ts: 1,
+                ts: now,
                 ts_nanos: 0,
                 level: "INFO".to_string(),
                 target: "cli".to_string(),
@@ -602,6 +606,51 @@ mod tests {
         let logs_count = log_row_count(logs_db_path(codex_home.as_path()).as_path()).await;
 
         assert_eq!(logs_count, 1);
+
+        let _ = tokio::fs::remove_dir_all(codex_home).await;
+    }
+
+    #[tokio::test]
+    async fn init_does_not_wait_for_logs_startup_maintenance() {
+        let codex_home = unique_temp_dir();
+        let _runtime = StateRuntime::init(codex_home.clone(), "test-provider".to_string())
+            .await
+            .expect("initialize runtime");
+        let startup_maintenance_hook_guard = install_startup_maintenance_test_hook();
+        let startup_maintenance_hook = startup_maintenance_hook_guard.hook();
+
+        let init_result = timeout(
+            Duration::from_secs(1),
+            StateRuntime::init(codex_home.clone(), "test-provider".to_string()),
+        )
+        .await;
+        let runtime = init_result
+            .expect("state runtime init should not wait for busy log maintenance")
+            .expect("initialize runtime while maintenance is blocked");
+        timeout(
+            Duration::from_secs(1),
+            startup_maintenance_hook.wait_until_started(),
+        )
+        .await
+        .expect("startup maintenance task should start in the background");
+        startup_maintenance_hook.release();
+
+        runtime
+            .insert_log(&LogEntry {
+                ts: 1,
+                ts_nanos: 0,
+                level: "INFO".to_string(),
+                target: "cli".to_string(),
+                message: Some("post-init-write".to_string()),
+                feedback_log_body: Some("post-init-write".to_string()),
+                thread_id: Some("thread-1".to_string()),
+                process_uuid: Some("proc-1".to_string()),
+                module_path: None,
+                file: None,
+                line: None,
+            })
+            .await
+            .expect("runtime should remain usable after deferred maintenance");
 
         let _ = tokio::fs::remove_dir_all(codex_home).await;
     }
