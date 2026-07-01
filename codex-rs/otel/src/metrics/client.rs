@@ -262,10 +262,7 @@ impl MetricsClientInner {
     }
 
     fn shutdown(&self) -> Result<()> {
-        debug!("flushing OTEL metrics");
-        self.meter_provider
-            .force_flush()
-            .map_err(|source| MetricsError::ProviderShutdown { source })?;
+        debug!("shutting down OTEL metrics");
         self.meter_provider
             .shutdown()
             .map_err(|source| MetricsError::ProviderShutdown { source })?;

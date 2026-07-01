@@ -90,7 +90,8 @@ pub use codex_rollout::StateDbHandle;
 pub use codex_state::log_db::LogDbLayer;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
-use tokio::time::timeout;
+use tokio::time::Instant;
+use tokio::time::timeout_at;
 use toml::Value as TomlValue;
 use tracing::warn;
 
@@ -100,6 +101,23 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_IN_PROCESS_CHANNEL_CAPACITY: usize = CHANNEL_CAPACITY;
 
 type PendingClientRequestResponse = std::result::Result<Result, JSONRPCErrorError>;
+
+async fn await_runtime_shutdown_tasks(
+    processor_handle: &mut tokio::task::JoinHandle<()>,
+    outbound_handle: &mut tokio::task::JoinHandle<()>,
+) {
+    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+    let shutdown_result = timeout_at(deadline, async {
+        let _ = tokio::join!(&mut *processor_handle, &mut *outbound_handle);
+    })
+    .await;
+    if shutdown_result.is_err() {
+        processor_handle.abort();
+        outbound_handle.abort();
+        let _ = processor_handle.await;
+        let _ = outbound_handle.await;
+    }
+}
 
 fn server_notification_requires_delivery(notification: &ServerNotification) -> bool {
     matches!(
@@ -321,6 +339,7 @@ impl InProcessClientHandle {
     pub async fn shutdown(self) -> IoResult<()> {
         let mut runtime_handle = self.runtime_handle;
         let (done_tx, done_rx) = oneshot::channel();
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
 
         if self
             .client
@@ -329,10 +348,10 @@ impl InProcessClientHandle {
             .await
             .is_ok()
         {
-            let _ = timeout(SHUTDOWN_TIMEOUT, done_rx).await;
+            let _ = timeout_at(deadline, done_rx).await;
         }
 
-        if let Err(_elapsed) = timeout(SHUTDOWN_TIMEOUT, &mut runtime_handle).await {
+        if let Err(_elapsed) = timeout_at(deadline, &mut runtime_handle).await {
             runtime_handle.abort();
             let _ = runtime_handle.await;
         }
@@ -703,14 +722,7 @@ async fn start_uninitialized(args: InProcessStartArgs) -> IoResult<InProcessClie
             )));
         }
 
-        if let Err(_elapsed) = timeout(SHUTDOWN_TIMEOUT, &mut processor_handle).await {
-            processor_handle.abort();
-            let _ = processor_handle.await;
-        }
-        if let Err(_elapsed) = timeout(SHUTDOWN_TIMEOUT, &mut outbound_handle).await {
-            outbound_handle.abort();
-            let _ = outbound_handle.await;
-        }
+        await_runtime_shutdown_tasks(&mut processor_handle, &mut outbound_handle).await;
 
         if let Some(done_tx) = shutdown_ack {
             let _ = done_tx.send(());
@@ -877,6 +889,19 @@ mod tests {
             .shutdown()
             .await
             .expect("in-process runtime should shutdown cleanly");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runtime_shutdown_tasks_share_timeout_budget() {
+        let mut processor_handle = tokio::spawn(std::future::pending::<()>());
+        let mut outbound_handle = tokio::spawn(std::future::pending::<()>());
+        let start = tokio::time::Instant::now();
+
+        await_runtime_shutdown_tasks(&mut processor_handle, &mut outbound_handle).await;
+
+        assert_eq!(tokio::time::Instant::now() - start, SHUTDOWN_TIMEOUT);
+        assert!(processor_handle.is_finished());
+        assert!(outbound_handle.is_finished());
     }
 
     #[test]

@@ -63,7 +63,6 @@ pub struct OtelProvider {
 impl OtelProvider {
     pub fn shutdown(&self) {
         if let Some(tracer_provider) = &self.tracer_provider {
-            let _ = tracer_provider.force_flush();
             let _ = tracer_provider.shutdown();
         }
         if let Some(metrics) = &self.metrics {
@@ -197,7 +196,6 @@ impl OtelProvider {
 impl Drop for OtelProvider {
     fn drop(&mut self) {
         if let Some(tracer_provider) = &self.tracer_provider {
-            let _ = tracer_provider.force_flush();
             let _ = tracer_provider.shutdown();
         }
         if let Some(metrics) = &self.metrics {

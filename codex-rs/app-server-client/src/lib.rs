@@ -63,7 +63,9 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 use tokio::time::timeout;
+use tokio::time::timeout_at;
 use toml::Value as TomlValue;
 use tracing::warn;
 
@@ -91,6 +93,27 @@ pub mod legacy_core {
 }
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn await_worker_shutdown(
+    response_rx: oneshot::Receiver<IoResult<()>>,
+    worker_handle: &mut tokio::task::JoinHandle<()>,
+) -> IoResult<()> {
+    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+    if let Ok(command_result) = timeout_at(deadline, response_rx).await {
+        command_result.map_err(|_| {
+            IoError::new(
+                ErrorKind::BrokenPipe,
+                "in-process app-server shutdown channel is closed",
+            )
+        })??;
+    }
+
+    if let Err(_elapsed) = timeout_at(deadline, &mut *worker_handle).await {
+        worker_handle.abort();
+        let _ = worker_handle.await;
+    }
+    Ok(())
+}
 
 /// Runs the embedded app-server personality migration.
 ///
@@ -769,17 +792,9 @@ impl InProcessAppServerClient {
             .send(ClientCommand::Shutdown { response_tx })
             .await
             .is_ok()
-            && let Ok(command_result) = timeout(SHUTDOWN_TIMEOUT, response_rx).await
         {
-            command_result.map_err(|_| {
-                IoError::new(
-                    ErrorKind::BrokenPipe,
-                    "in-process app-server shutdown channel is closed",
-                )
-            })??;
-        }
-
-        if let Err(_elapsed) = timeout(SHUTDOWN_TIMEOUT, &mut worker_handle).await {
+            await_worker_shutdown(response_rx, &mut worker_handle).await?;
+        } else if let Err(_elapsed) = timeout(SHUTDOWN_TIMEOUT, &mut worker_handle).await {
             worker_handle.abort();
             let _ = worker_handle.await;
         }
@@ -2317,5 +2332,19 @@ mod tests {
             .await
             .expect("shutdown should not wait for the 5s fallback timeout")
             .expect("shutdown should complete");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_shutdown_uses_shared_timeout_budget() {
+        let (_response_tx, response_rx) = oneshot::channel();
+        let mut worker_handle = tokio::spawn(std::future::pending::<()>());
+        let start = tokio::time::Instant::now();
+
+        await_worker_shutdown(response_rx, &mut worker_handle)
+            .await
+            .expect("shutdown helper should abort after one shared timeout budget");
+
+        assert_eq!(tokio::time::Instant::now() - start, SHUTDOWN_TIMEOUT);
+        assert!(worker_handle.is_finished());
     }
 }
