@@ -1,3 +1,23 @@
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SequenceMatchKind {
+    Exact,
+    Rstrip,
+    Trim,
+    NormalizedTrim,
+}
+
+impl SequenceMatchKind {
+    pub(crate) fn is_exact(self) -> bool {
+        matches!(self, Self::Exact)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SequenceMatch {
+    pub(crate) start: usize,
+    pub(crate) kind: SequenceMatchKind,
+}
+
 /// Attempt to find the sequence of `pattern` lines within `lines` beginning at or after `start`.
 /// Returns the starting index of the match or `None` if not found. Matches are attempted with
 /// decreasing strictness: exact match, then ignoring trailing whitespace, then ignoring leading
@@ -15,8 +35,20 @@ pub(crate) fn seek_sequence(
     start: usize,
     eof: bool,
 ) -> Option<usize> {
+    seek_sequence_match(lines, pattern, start, eof).map(|sequence_match| sequence_match.start)
+}
+
+pub(crate) fn seek_sequence_match(
+    lines: &[String],
+    pattern: &[String],
+    start: usize,
+    eof: bool,
+) -> Option<SequenceMatch> {
     if pattern.is_empty() {
-        return Some(start);
+        return Some(SequenceMatch {
+            start,
+            kind: SequenceMatchKind::Exact,
+        });
     }
 
     // When the pattern is longer than the available input there is no possible
@@ -34,7 +66,10 @@ pub(crate) fn seek_sequence(
     // Exact match first.
     for i in search_start..=lines.len().saturating_sub(pattern.len()) {
         if lines[i..i + pattern.len()] == *pattern {
-            return Some(i);
+            return Some(SequenceMatch {
+                start: i,
+                kind: SequenceMatchKind::Exact,
+            });
         }
     }
     // Then rstrip match.
@@ -47,7 +82,10 @@ pub(crate) fn seek_sequence(
             }
         }
         if ok {
-            return Some(i);
+            return Some(SequenceMatch {
+                start: i,
+                kind: SequenceMatchKind::Rstrip,
+            });
         }
     }
     // Finally, trim both sides to allow more lenience.
@@ -60,7 +98,10 @@ pub(crate) fn seek_sequence(
             }
         }
         if ok {
-            return Some(i);
+            return Some(SequenceMatch {
+                start: i,
+                kind: SequenceMatchKind::Trim,
+            });
         }
     }
 
@@ -102,7 +143,10 @@ pub(crate) fn seek_sequence(
             }
         }
         if ok {
-            return Some(i);
+            return Some(SequenceMatch {
+                start: i,
+                kind: SequenceMatchKind::NormalizedTrim,
+            });
         }
     }
 

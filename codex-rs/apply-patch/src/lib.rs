@@ -30,6 +30,7 @@ pub use invocation::verify_apply_patch_args;
 pub use standalone_executable::main;
 
 use crate::invocation::ExtractHeredocError;
+use crate::seek_sequence::SequenceMatchKind;
 
 /// Special argv[1] flag used when the Codex executable self-invokes to run the
 /// internal `apply_patch` path.
@@ -763,8 +764,12 @@ fn compute_replacements(
         // located reliably.
 
         let mut pattern: &[String] = &chunk.old_lines;
-        let mut found =
-            seek_sequence::seek_sequence(original_lines, pattern, line_index, chunk.is_end_of_file);
+        let mut found = seek_sequence::seek_sequence_match(
+            original_lines,
+            pattern,
+            line_index,
+            chunk.is_end_of_file,
+        );
 
         let mut new_slice: &[String] = &chunk.new_lines;
 
@@ -776,7 +781,7 @@ fn compute_replacements(
                 new_slice = &new_slice[..new_slice.len() - 1];
             }
 
-            found = seek_sequence::seek_sequence(
+            found = seek_sequence::seek_sequence_match(
                 original_lines,
                 pattern,
                 line_index,
@@ -784,8 +789,20 @@ fn compute_replacements(
             );
         }
 
-        if let Some(start_idx) = found {
-            replacements.push((start_idx, pattern.len(), new_slice.to_vec()));
+        if let Some(sequence_match) = found {
+            let start_idx = sequence_match.start;
+            let new_lines = if sequence_match.kind.is_exact() {
+                new_slice.to_vec()
+            } else {
+                preserve_context_lines_for_fuzzy_match(
+                    original_lines,
+                    pattern,
+                    new_slice,
+                    start_idx,
+                    sequence_match.kind,
+                )
+            };
+            replacements.push((start_idx, pattern.len(), new_lines));
             line_index = start_idx + pattern.len();
         } else {
             return Err(ApplyPatchError::ComputeReplacements(format!(
@@ -799,6 +816,55 @@ fn compute_replacements(
     replacements.sort_by_key(|(index, _, _)| *index);
 
     Ok(replacements)
+}
+
+fn preserve_context_lines_for_fuzzy_match(
+    original_lines: &[String],
+    old_slice: &[String],
+    new_slice: &[String],
+    start_idx: usize,
+    match_kind: SequenceMatchKind,
+) -> Vec<String> {
+    debug_assert!(!match_kind.is_exact());
+    let mut replacement = new_slice.to_vec();
+    for (old_idx, new_idx) in longest_common_line_subsequence(old_slice, new_slice) {
+        replacement[new_idx] = original_lines[start_idx + old_idx].clone();
+    }
+
+    replacement
+}
+
+fn longest_common_line_subsequence(
+    old_slice: &[String],
+    new_slice: &[String],
+) -> Vec<(usize, usize)> {
+    let mut dp = vec![vec![0usize; new_slice.len() + 1]; old_slice.len() + 1];
+    for old_idx in (0..old_slice.len()).rev() {
+        for new_idx in (0..new_slice.len()).rev() {
+            dp[old_idx][new_idx] = if old_slice[old_idx] == new_slice[new_idx] {
+                1 + dp[old_idx + 1][new_idx + 1]
+            } else {
+                dp[old_idx + 1][new_idx].max(dp[old_idx][new_idx + 1])
+            };
+        }
+    }
+
+    let mut old_idx = 0;
+    let mut new_idx = 0;
+    let mut matches = Vec::new();
+    while old_idx < old_slice.len() && new_idx < new_slice.len() {
+        if old_slice[old_idx] == new_slice[new_idx] {
+            matches.push((old_idx, new_idx));
+            old_idx += 1;
+            new_idx += 1;
+        } else if dp[old_idx + 1][new_idx] >= dp[old_idx][new_idx + 1] {
+            old_idx += 1;
+        } else {
+            new_idx += 1;
+        }
+    }
+
+    matches
 }
 
 /// Apply the `(start_index, old_len, new_lines)` replacements to `original_lines`,
@@ -1364,6 +1430,54 @@ mod tests {
         assert_eq!(stdout_str, expected_out);
 
         // No stderr expected.
+        assert_eq!(String::from_utf8(stderr).unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn test_fuzzy_context_match_preserves_original_indentation() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("example.py");
+        let original = r#"    if lower.startswith("kimi-"):
+        return f"Kimi {slug[5:].upper()}"
+    if lower.startswith("minimax-"):
+        return f"MiniMax {slug[8:].upper()}"
+"#;
+        fs::write(&path, original).unwrap();
+
+        let patch = wrap_patch(&format!(
+            r#"*** Update File: {}
+@@
+   if lower.startswith("kimi-"):
+       return f"Kimi {{slug[5:].upper()}}"
++    if lower.startswith("qwen"):
++        return f"Qwen {{slug[4:].upper()}}"
+    if lower.startswith("minimax-"):
+        return f"MiniMax {{slug[8:].upper()}}""#,
+            path.display()
+        ));
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        apply_patch(
+            &patch,
+            &PathUri::from_host_native_path(dir.path()).expect("absolute test path"),
+            &mut stdout,
+            &mut stderr,
+            LOCAL_FS.as_ref(),
+            /*sandbox*/ None,
+        )
+        .await
+        .unwrap();
+
+        let expected = r#"    if lower.startswith("kimi-"):
+        return f"Kimi {slug[5:].upper()}"
+    if lower.startswith("qwen"):
+        return f"Qwen {slug[4:].upper()}"
+    if lower.startswith("minimax-"):
+        return f"MiniMax {slug[8:].upper()}"
+"#;
+        let contents = fs::read_to_string(&path).unwrap();
+        assert_eq!(contents, expected);
         assert_eq!(String::from_utf8(stderr).unwrap(), "");
     }
 
