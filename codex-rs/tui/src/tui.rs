@@ -17,8 +17,10 @@ use crossterm::Command;
 use crossterm::SynchronizedUpdate;
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::DisableBracketedPaste;
+#[cfg(not(windows))]
 use crossterm::event::DisableFocusChange;
 use crossterm::event::EnableBracketedPaste;
+#[cfg(not(windows))]
 use crossterm::event::EnableFocusChange;
 use crossterm::event::KeyEvent;
 use crossterm::terminal::EnterAlternateScreen;
@@ -86,6 +88,14 @@ fn should_emit_notification(condition: NotificationCondition, terminal_focused: 
     }
 }
 
+fn focus_change_ansi_required() -> bool {
+    focus_change_ansi_required_for(cfg!(windows))
+}
+
+fn focus_change_ansi_required_for(is_windows: bool) -> bool {
+    !is_windows
+}
+
 impl Drop for Tui {
     fn drop(&mut self) {
         if let Err(err) = self.clear_ambient_pet_image() {
@@ -99,6 +109,7 @@ mod tests {
     use std::io::Write as _;
 
     use super::clear_for_viewport_change;
+    use super::focus_change_ansi_required_for;
     use super::should_emit_notification;
     use crate::custom_terminal::Terminal as CustomTerminal;
     use crate::test_backend::VT100Backend;
@@ -128,6 +139,16 @@ mod tests {
             NotificationCondition::Unfocused,
             /*terminal_focused*/ false
         ));
+    }
+
+    #[test]
+    fn focus_change_ansi_is_skipped_on_windows() {
+        assert!(!focus_change_ansi_required_for(/*is_windows*/ true));
+    }
+
+    #[test]
+    fn focus_change_ansi_is_enabled_off_windows() {
+        assert!(focus_change_ansi_required_for(/*is_windows*/ false));
     }
 
     #[test]
@@ -186,7 +207,10 @@ pub fn set_modes() -> Result<()> {
     // gracefully if unsupported.
     keyboard_modes::enable_keyboard_enhancement();
 
-    let _ = execute!(stdout(), EnableFocusChange);
+    if focus_change_ansi_required() {
+        #[cfg(not(windows))]
+        let _ = execute!(stdout(), EnableFocusChange);
+    }
     Ok(())
 }
 
@@ -258,7 +282,10 @@ fn restore_common(
     if let Err(err) = execute!(stdout(), DisableBracketedPaste) {
         first_error.get_or_insert(err);
     }
-    let _ = execute!(stdout(), DisableFocusChange);
+    if focus_change_ansi_required() {
+        #[cfg(not(windows))]
+        let _ = execute!(stdout(), DisableFocusChange);
+    }
     if matches!(raw_mode_restore, RawModeRestore::Disable)
         && let Err(err) = disable_raw_mode()
     {
